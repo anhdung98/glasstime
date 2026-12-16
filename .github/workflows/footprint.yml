@@ -22,6 +22,14 @@ jobs:
           New-Item -ItemType Directory new | Out-Null
           Copy-Item target/release/glasstime.exe new
           scripts/footprint-windows.ps1 -Exe old/Glasstime/glasstime.exe, new/glasstime.exe
+      - shell: pwsh
+        run: |
+          scripts/smoke-windows.ps1
+          Set-Content smoke/vi.toml "[system]`nlanguage = `"vi`""
+          Start-Process target/release/glasstime.exe -ArgumentList "--config", "smoke/vi.toml", "--capture", "smoke/tabs" -Wait
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: smoke, path: smoke }
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: footprint, path: footprint }

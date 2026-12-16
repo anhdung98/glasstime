@@ -504,7 +504,11 @@ impl App {
         // Keep a steady cadence, but do not try to catch up after a stall.
         let paced =
             if now - wall.next < pace.step { wall.next + pace.step } else { now + pace.step };
+        let rest = self.start.elapsed().as_secs_f64() + wall.surface.rest();
         wall.next = paced.max(now).min(now + pace.tick);
+        if wall.surface.rest() > 0.0 {
+            wall.next = wall.next.max(rest);
+        }
     }
 
     /// Runs twice a second: everything the system does not notify us about.

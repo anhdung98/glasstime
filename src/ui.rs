@@ -269,6 +269,8 @@ impl Settings {
                 target.present();
             }
             watch.step("settings present");
+            // Input still redraws at once; only the animation slows down.
+            self.next += self.surface.rest();
         }
         for id in &output.textures_delta.free {
             self.painter.free_texture(id);

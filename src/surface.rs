@@ -27,6 +27,8 @@ impl Watch {
 pub struct Surface {
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
+    /// How long the GPU kept us waiting for the last frame, in seconds.
+    waited: f64,
 }
 
 impl Surface {
@@ -67,7 +69,7 @@ impl Surface {
             view_formats: vec![],
         };
         surface.configure(&gpu.device, &config);
-        Ok(Self { surface, config })
+        Ok(Self { surface, config, waited: 0.0 })
     }
 
     pub fn size(&self) -> [u32; 2] {
@@ -81,8 +83,21 @@ impl Surface {
         }
     }
 
+    /// Extra rest before the next animation frame, so that a GPU which cannot keep up still has
+    /// time for other programs. Waits of up to two refreshes are ordinary.
+    pub fn rest(&self) -> f64 {
+        if self.waited > 0.035 { (self.waited * 2.0).min(1.0) } else { 0.0 }
+    }
+
     /// The next texture to draw into, or `None` if this frame should be skipped.
     pub fn acquire(&mut self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
+        let started = std::time::Instant::now();
+        let texture = self.next_texture(gpu);
+        self.waited = started.elapsed().as_secs_f64();
+        texture
+    }
+
+    fn next_texture(&mut self, gpu: &Gpu) -> Option<wgpu::SurfaceTexture> {
         use wgpu::CurrentSurfaceTexture as Current;
         for _ in 0..2 {
             match self.surface.get_current_texture() {
