@@ -1,5 +1,5 @@
 //! The settings window. The wallpaper itself is the live preview; this window adds a small
-//! draggable copy of it and a gallery of animated thumbnails.
+//! draggable copy of it and a gallery of ready-made thumbnails.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,13 +14,19 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use crate::app::pace;
 use crate::config::*;
-use crate::gpu::{Frame, Gpu, Output, Stage};
+use crate::gpu::{Frame, Gpu, Output, Ready, Stage};
 use crate::surface::Surface;
 
 const ACCENT: Color32 = Color32::from_rgb(94, 170, 255);
-const THUMB: [u32; 2] = [384, 216];
-const FPS: f64 = 30.0;
+/// All styles side by side, made with `glasstime render --gallery`.
+const GALLERY: &[u8] = include_bytes!("../assets/gallery.webp");
+pub const GALLERY_COLUMNS: usize = 4;
+/// The preview is only a preview; the wallpaper itself runs at full speed.
+const PREVIEW_FPS: f64 = 30.0;
+/// Mouse movements alone must not redraw more often than this.
+const MAX_FPS: f64 = 60.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -56,8 +62,9 @@ pub struct Settings {
     painter: egui_wgpu::Renderer,
     tab: Tab,
     preview: Option<Offscreen>,
-    thumbs: Vec<(Style, Offscreen)>,
+    gallery: Option<egui::TextureHandle>,
     pub next: f64,
+    drawn: f64,
     /// Windows are created hidden and shown once the first frame is ready.
     shown: bool,
     minimized: bool,
@@ -106,8 +113,9 @@ impl Settings {
             painter,
             tab: Tab::Style,
             preview: None,
-            thumbs: Vec::new(),
+            gallery: None,
             next: 0.0,
+            drawn: 0.0,
             shown: false,
             minimized: false,
             frames: 0,
@@ -127,19 +135,25 @@ impl Settings {
             _ => {}
         }
         let _ = self.input.on_window_event(&self.window, event);
-        self.next = 0.0; // react at once instead of at the next animation frame
+        self.redraw_soon();
         true
     }
 
+    /// Reacts to something new instead of waiting for the next animation frame.
+    pub fn redraw_soon(&mut self) {
+        self.next = self.next.min(self.drawn + 1.0 / MAX_FPS);
+    }
+
     fn offscreen(&mut self, gpu: &Gpu, size: [u32; 2]) -> Offscreen {
-        let texture = gpu.offscreen(size);
+        // The same format as the wallpaper, so that both share one pipeline.
+        let texture = gpu.offscreen(size, self.surface.config.format);
         let view = texture.create_view(&Default::default());
         let id = self.painter.register_native_texture(&gpu.device, &view, wgpu::FilterMode::Linear);
         Offscreen { texture, view, id, output: gpu.output() }
     }
 
     pub fn draw(&mut self, gpu: &mut Gpu, cfg: &mut Config, scene: &Scene) -> Result<Vec<Action>> {
-        self.next = scene.now + 1.0 / FPS;
+        self.drawn = scene.now;
         if self.minimized {
             self.next = scene.now + 0.5;
             return Ok(Vec::new());
@@ -155,58 +169,42 @@ impl Settings {
             }
             self.preview = Some(self.offscreen(gpu, size));
         }
-        // One thumbnail per frame: each brings its own pipeline and font.
-        if self.tab == Tab::Style && self.thumbs.len() < Style::ALL.len() {
-            let item = self.offscreen(gpu, THUMB);
-            self.thumbs.push((Style::ALL[self.thumbs.len()], item));
+        if self.tab == Tab::Style && self.gallery.is_none() {
+            self.gallery = Some(load_gallery(&self.ctx)?);
         }
 
         let mut actions = Vec::new();
         let input = self.input.take_egui_input(&self.window);
         let (tab, preview) = (&mut self.tab, self.preview.as_ref().map(|p| p.id));
-        let thumbs: Vec<_> = self.thumbs.iter().map(|(s, t)| (*s, t.id)).collect();
+        let gallery = self.gallery.as_ref();
         let output = self.ctx.clone().run_ui(input, |ui| {
-            layout(ui, cfg, tab, preview, &thumbs, size, scene, &mut actions);
+            layout(ui, cfg, tab, preview, gallery, size, scene, &mut actions);
         });
         self.input.handle_platform_output(&self.window, output.platform_output);
+        // Sleep until egui, the clock in the preview or an event needs another frame.
+        let delay = output.viewport_output.values().map(|v| v.repaint_delay).min();
+        self.next = scene.now + delay.map_or(f64::INFINITY, |d| d.as_secs_f64());
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        if cfg.background.source == Source::Animated {
-            gpu.draw_effect(&mut encoder, &cfg.background, scene.now);
-        }
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut stage = scene.stage.clone();
-        let mut render = |target: &mut Offscreen, cfg: &Config, gpu: &mut Gpu| {
+        if let Some(preview) = &mut self.preview
+            && gpu.prepare(self.surface.config.format, &mut preview.output, cfg) != Ready::Nothing
+        {
+            if cfg.background.source == Source::Animated {
+                gpu.draw_effect(&mut encoder, &cfg.background, scene.now);
+            }
             let mut frame = Frame {
                 cfg,
-                stage: &mut stage,
-                size: [target.texture.width(), target.texture.height()],
+                stage: &mut scene.stage.clone(),
+                size,
                 wall_clock: scene.wall_clock,
                 now: scene.now,
                 transparent: false,
             };
-            gpu.draw(&mut encoder, &target.view, format, &mut target.output, &mut frame);
-        };
-        if let Some(preview) = &mut self.preview {
-            render(preview, cfg, gpu);
-        }
-        if self.tab == Tab::Style {
-            for (style, thumb) in &mut self.thumbs {
-                let mut cfg = cfg.clone();
-                style.apply_preset(&mut cfg.clock);
-                let c = &mut cfg.clock;
-                (c.x, c.y, c.layout) = (0.5, 0.5, Layout::Inline);
-                c.precision = if style.is_dial() { Precision::Seconds } else { Precision::Minutes };
-                c.size = match style {
-                    s if s.is_dial() => 0.25,
-                    Style::Flip | Style::GlassPanel | Style::Segment => 0.34,
-                    _ => 0.40,
-                };
-                c.show_ampm = false;
-                cfg.date.show = false;
-                cfg.look.opacity = 1.0;
-                render(thumb, &cfg, gpu);
-            }
+            let format = self.surface.config.format;
+            let moving =
+                gpu.draw(&mut encoder, &preview.view, format, &mut preview.output, &mut frame);
+            let pace = pace(cfg, scene.wall_clock, moving, PREVIEW_FPS);
+            self.next = self.next.min(scene.now + pace.step.min(pace.tick));
         }
 
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
@@ -294,7 +292,7 @@ impl Settings {
             (Tab::Background, "background"),
             (Tab::System, "system"),
         ];
-        // The first tab takes a while to fill its gallery and to load the wallpaper.
+        // Loading the wallpaper and building the first pipelines takes a moment.
         const WARM_UP: usize = 90;
         const PER_TAB: usize = 8;
         let step = self.frames.saturating_sub(WARM_UP);
@@ -308,6 +306,13 @@ impl Settings {
         self.draw(gpu, cfg, scene)?;
         Ok(false)
     }
+}
+
+fn load_gallery(ctx: &egui::Context) -> Result<egui::TextureHandle> {
+    let image = image::load_from_memory(GALLERY)?.into_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Ok(ctx.load_texture("gallery", image, egui::TextureOptions::LINEAR))
 }
 
 pub fn window_icon() -> Option<winit::window::Icon> {
@@ -364,7 +369,7 @@ fn layout(
     cfg: &mut Config,
     tab: &mut Tab,
     preview: Option<TextureId>,
-    thumbs: &[(Style, TextureId)],
+    gallery: Option<&egui::TextureHandle>,
     preview_size: [u32; 2],
     scene: &Scene,
     actions: &mut Vec<Action>,
@@ -408,7 +413,7 @@ fn layout(
         }
         ui.add_space(2.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match tab {
-            Tab::Style => style_tab(ui, cfg, thumbs, lang),
+            Tab::Style => style_tab(ui, cfg, gallery, lang),
             Tab::Clock => clock_tab(ui, cfg, lang, actions),
             Tab::Look => look_tab(ui, cfg, lang),
             Tab::Background => background_tab(ui, cfg, lang, scene, actions),
@@ -562,20 +567,25 @@ fn combo<T: Copy + PartialEq>(
 
 // ---------------------------------------------------------------- tabs
 
-fn style_tab(ui: &mut Ui, cfg: &mut Config, thumbs: &[(Style, TextureId)], lang: Lang) {
+fn style_tab(ui: &mut Ui, cfg: &mut Config, gallery: Option<&egui::TextureHandle>, lang: Lang) {
     let gap = 12.0;
     let columns = (ui.available_width() / 235.0).floor().max(2.0);
     let width = (ui.available_width() - gap * (columns - 1.0) - 4.0) / columns;
-    let size = vec2(width, width * THUMB[1] as f32 / THUMB[0] as f32);
+    let size = vec2(width, width * 9.0 / 16.0);
     egui::Grid::new("styles").spacing(Vec2::splat(gap)).show(ui, |ui| {
         for (i, &style) in Style::ALL.iter().enumerate() {
             let (rect, response) = ui.allocate_exact_size(size + vec2(0.0, 28.0), Sense::click());
             let picture = egui::Rect::from_min_size(rect.min, size);
             let selected = cfg.clock.style == style;
-            if let Some((_, id)) = thumbs.iter().find(|(s, _)| *s == style) {
-                egui::Image::new((*id, size)).corner_radius(10.0).paint_at(ui, picture);
-            } else {
-                ui.painter().rect_filled(picture, 10.0, Color32::from_rgb(30, 32, 40));
+            if let Some(gallery) = gallery {
+                let rows = Style::ALL.len().div_ceil(GALLERY_COLUMNS);
+                let cell = vec2(1.0 / GALLERY_COLUMNS as f32, 1.0 / rows as f32);
+                let at = vec2((i % GALLERY_COLUMNS) as f32, (i / GALLERY_COLUMNS) as f32) * cell;
+                let uv = egui::Rect::from_min_size(at.to_pos2(), cell);
+                egui::Image::new((gallery.id(), size))
+                    .uv(uv)
+                    .corner_radius(10.0)
+                    .paint_at(ui, picture);
             }
             let stroke = match (selected, response.hovered()) {
                 (true, _) => Stroke::new(2.5, ACCENT),

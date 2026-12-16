@@ -48,6 +48,13 @@ pub struct TextField {
     pub ink_width: f32,
 }
 
+impl Atlas {
+    /// Stands in while the real one is being built.
+    pub fn empty() -> Self {
+        Self { texels: Vec::new(), advance: [0.7; GLYPHS.len()], half_width: [0.3; GLYPHS.len()] }
+    }
+}
+
 fn bundled(choice: FontChoice) -> &'static [u8] {
     match choice {
         FontChoice::Inter | FontChoice::Custom => include_bytes!("../assets/fonts/Inter.ttf"),
@@ -133,8 +140,8 @@ pub fn build_atlas(font: &FontArc) -> Atlas {
         );
         canvas.distance(out, 1.0 / px);
     };
-    // Four threads are quick enough and keep the scratch memory small.
-    const SHARE: usize = GLYPHS.len().div_ceil(4);
+    // Two threads are quick enough, keep the scratch memory small and leave cores to others.
+    const SHARE: usize = GLYPHS.len().div_ceil(2);
     std::thread::scope(|scope| {
         let shares = texels.chunks_mut(layer * SHARE).zip(half_width.chunks_mut(SHARE));
         for (n, (texels, halves)) in shares.enumerate() {

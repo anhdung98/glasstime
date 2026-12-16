@@ -6,16 +6,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use chrono::{Local, Timelike};
+use chrono::{Local, NaiveDateTime, Timelike};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowId};
 
 use crate::config::{Config, FontChoice, Monitors, Paths, Precision, Source};
 use crate::feed::{self, Feed, Request};
-use crate::gpu::{Frame, Gpu, Output, Stage};
+use crate::gpu::{Frame, Gpu, Output, Ready, Stage};
 use crate::picture::Picture;
 use crate::surface::Surface;
 use crate::tray::{self, Tray};
@@ -25,6 +25,8 @@ use crate::{font, platform};
 pub enum Wake {
     Menu(tray_icon::menu::MenuId),
     Feed(feed::Event),
+    /// A pipeline or font that was missing has been built.
+    Built,
 }
 
 #[derive(Default)]
@@ -63,6 +65,7 @@ struct App {
     save_at: Option<f64>,
     first_run: bool,
     gpu: Option<Gpu>,
+    proxy: EventLoopProxy<Wake>,
     feed: Feed,
     walls: Vec<Wall>,
     settings: Option<Settings>,
@@ -111,6 +114,7 @@ pub fn run(options: Options) -> Result<()> {
         save_at: None,
         first_run,
         gpu: None,
+        proxy,
         feed,
         walls: Vec::new(),
         settings: None,
@@ -155,7 +159,14 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.config_changed(event_loop, &before);
             }
-            Wake::Feed(feed::Event::Caption(caption)) => self.caption = caption,
+            Wake::Built => {
+                self.tidy_at = Some(self.now() + 3.0);
+                self.redraw();
+            }
+            Wake::Feed(feed::Event::Caption(caption)) => {
+                self.caption = caption;
+                self.redraw_settings();
+            }
             Wake::Feed(feed::Event::Pictures(pictures)) => self.show_pictures(pictures),
         }
     }
@@ -166,7 +177,7 @@ impl ApplicationHandler<Wake> for App {
         if let Some(settings) = self.settings.as_mut().filter(|s| s.window.id() == id) {
             if !settings.on_event(gpu, &event) {
                 self.settings = None;
-                gpu.trim();
+                gpu.trim(&self.cfg);
                 self.tidy_at = Some(now + 1.0);
                 self.save();
                 if self.tray.is_none() {
@@ -249,7 +260,8 @@ impl App {
     }
 
     fn launch(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        self.gpu = Some(Gpu::new()?);
+        let proxy = self.proxy.clone();
+        self.gpu = Some(Gpu::in_background(move || drop(proxy.send_event(Wake::Built)))?);
         self.build_walls(event_loop);
         match Tray::new(&self.cfg) {
             Ok(tray) => self.tray = Some(tray),
@@ -423,6 +435,13 @@ impl App {
         for wall in &mut self.walls {
             wall.next = 0.0;
         }
+        self.redraw_settings();
+    }
+
+    fn redraw_settings(&mut self) {
+        if let Some(settings) = &mut self.settings {
+            settings.redraw_soon();
+        }
     }
 
     fn is_visible(&self, i: usize) -> bool {
@@ -449,6 +468,11 @@ impl App {
             wall.transparent = transparent;
             platform::set_transparent(&wall.window, transparent);
         }
+        let format = wall.surface.config.format;
+        if gpu.prepare(format, &mut wall.output, &self.cfg) == Ready::Nothing {
+            wall.next = f64::INFINITY; // `Wake::Built` continues from here
+            return;
+        }
         let Some(target) = wall.surface.acquire(gpu) else {
             wall.next = now + 0.25;
             return;
@@ -462,39 +486,17 @@ impl App {
         let wall_clock = Local::now().naive_local();
         let size = wall.surface.size();
         let mut frame = Frame { cfg, stage: &mut wall.stage, size, wall_clock, now, transparent };
-        let format = wall.surface.config.format;
         let animating = gpu.draw(&mut encoder, &view, format, &mut wall.output, &mut frame);
         gpu.queue.submit([encoder.finish()]);
         target.present();
         wall.minute = wall_clock.minute();
         wall.frames += 1;
 
-        // Decide when the picture changes next; between ticks the GPU stays asleep.
-        let c = &cfg.clock;
-        let b = &cfg.background;
-        let fast = animating
-            || c.blink_colon
-            || c.precision.decimals() > 0
-            || c.style.is_animated()
-            || c.style == crate::config::Style::Water
-            || (b.source == Source::Animated && b.speed > 0.0)
-            || (b.drift && !matches!(b.source, Source::Animated | Source::Solid));
-        let fps = cfg.system.fps as f64;
-        let step = if fast {
-            1.0 / fps
-        } else if c.style.is_glass() && cfg.glass.shimmer > 0.0 {
-            1.0 / fps.min(30.0) // the light drifts slowly
-        } else {
-            f64::INFINITY
-        };
-        let fraction = (wall_clock.nanosecond() % 1_000_000_000) as f64 / 1e9;
-        let tick = match c.precision {
-            Precision::Minutes => 60.0 - wall_clock.second() as f64 - fraction,
-            _ => 1.0 - fraction,
-        } + 0.001;
+        let pace = pace(cfg, wall_clock, animating, cfg.system.fps as f64);
         // Keep a steady cadence, but do not try to catch up after a stall.
-        let paced = if now - wall.next < step { wall.next + step } else { now + step };
-        wall.next = paced.max(now).min(now + tick);
+        let paced =
+            if now - wall.next < pace.step { wall.next + pace.step } else { now + pace.step };
+        wall.next = paced.max(now).min(now + pace.tick);
     }
 
     /// Runs twice a second: everything the system does not notify us about.
@@ -502,6 +504,9 @@ impl App {
         self.checks += 1;
         if self.tidy_at.is_some_and(|at| self.now() >= at) {
             self.tidy_at = None;
+            if let Some(gpu) = &self.gpu {
+                gpu.collect();
+            }
             platform::release_free_memory();
         }
         let request = self.paths.data.join("show-settings");
@@ -668,6 +673,39 @@ impl App {
             log::error!("cannot save {}: {err:#}", self.paths.config.display());
         }
     }
+}
+
+/// Seconds until the picture changes next; between those moments the GPU stays asleep.
+pub struct Pace {
+    /// For continuous motion, infinite if there is none.
+    pub step: f64,
+    /// Until the next second or minute.
+    pub tick: f64,
+}
+
+pub fn pace(cfg: &Config, wall_clock: NaiveDateTime, animating: bool, fps: f64) -> Pace {
+    let c = &cfg.clock;
+    let b = &cfg.background;
+    let fast = animating
+        || c.blink_colon
+        || c.precision.decimals() > 0
+        || c.style.is_animated()
+        || c.style == crate::config::Style::Water
+        || (b.source == Source::Animated && b.speed > 0.0)
+        || (b.drift && !matches!(b.source, Source::Animated | Source::Solid));
+    let step = if fast {
+        1.0 / fps
+    } else if c.style.is_glass() && cfg.glass.shimmer > 0.0 {
+        1.0 / fps.min(30.0) // the light drifts slowly
+    } else {
+        f64::INFINITY
+    };
+    let fraction = (wall_clock.nanosecond() % 1_000_000_000) as f64 / 1e9;
+    let tick = match c.precision {
+        Precision::Minutes => 60.0 - wall_clock.second() as f64 - fraction,
+        _ => 1.0 - fraction,
+    } + 0.001;
+    Pace { step, tick }
 }
 
 fn set_autostart(on: bool) -> Result<()> {

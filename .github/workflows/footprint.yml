@@ -1,0 +1,29 @@
+# Compares the first start of this branch with the latest release.
+name: Footprint
+on:
+  push:
+    branches: [lighter]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 --pattern "*windows*" --dir old
+          Expand-Archive old/Glasstime-windows-x64.zip old
+          New-Item -ItemType Directory new | Out-Null
+          Copy-Item target/release/glasstime.exe new
+          scripts/footprint-windows.ps1 -Exe old/Glasstime/glasstime.exe, new/glasstime.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: footprint, path: footprint }
+      - uses: actions/upload-artifact@v4
+        with: { name: Glasstime-windows-x64, path: target/release/glasstime.exe }

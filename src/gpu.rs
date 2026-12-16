@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -15,7 +16,8 @@ use crate::font::{self, Atlas, GLYPHS, LAYER};
 use crate::picture::{Picture, Stats, hsv_to_rgb, rgb_to_hsv};
 
 const EFFECT_SIZE: [u32; 2] = [640, 360];
-const OFFSCREEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const EFFECT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub const OFFSCREEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -112,6 +114,98 @@ pub struct Output {
     uniforms: wgpu::Buffer,
     face: Face,
     date: Option<DateTexture>,
+    /// The font in use; it stays until the one the settings ask for has been built.
+    font: Option<(FontKey, Rc<FontSet>)>,
+    /// A complete frame has been drawn, as opposed to just the background.
+    complete: bool,
+}
+
+/// How much of a scene can be drawn right now; the rest is being built in the background.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ready {
+    Nothing,
+    Background,
+    Everything,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Program {
+    Background,
+    Clock(Style),
+    Effect,
+}
+
+type ProgramKey = (wgpu::TextureFormat, Program);
+
+enum Job {
+    Program(ProgramKey),
+    Font(FontKey),
+}
+
+enum Built {
+    Program(ProgramKey, wgpu::RenderPipeline),
+    Font(FontKey, Box<FontSet>),
+}
+
+/// Builds pipelines and fonts. Compiling one of the shaders can take a second on Windows.
+struct Builder {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    scene: (wgpu::PipelineLayout, wgpu::ShaderModule),
+    effect: (wgpu::PipelineLayout, wgpu::ShaderModule),
+}
+
+impl Builder {
+    fn build(&self, job: Job) -> Built {
+        let started = std::time::Instant::now();
+        match job {
+            Job::Program(key) => {
+                let pipeline = self.program(key);
+                log::debug!("{:?} built in {:?}", key.1, started.elapsed());
+                Built::Program(key, pipeline)
+            }
+            Job::Font(key) => {
+                let set = self.font(&key);
+                log::debug!("font {:?} {} built in {:?}", key.0, key.2, started.elapsed());
+                Built::Font(key, Box::new(set))
+            }
+        }
+    }
+
+    fn program(&self, (format, program): ProgramKey) -> wgpu::RenderPipeline {
+        let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let ((layout, shader), entries, blend, style) = match program {
+            Program::Background => (&self.scene, ["vs_full", "fs_background"], None, Some(0)),
+            Program::Clock(s) => (&self.scene, ["vs_clock", "fs_clock"], blend, Some(s as u32)),
+            Program::Effect => (&self.effect, ["vs_full", "fs_effect"], None, None),
+        };
+        let constants: Vec<_> = style.map(|s| ("STYLE", s as f64)).into_iter().collect();
+        pipeline(&self.device, layout, shader, entries, format, blend, &constants)
+    }
+
+    fn font(&self, key: &FontKey) -> FontSet {
+        let font = font::load(key.0, key.1.as_deref(), key.2 as f32).unwrap_or_else(|err| {
+            log::warn!("falling back to Inter: {err:#}");
+            font::load(FontChoice::Inter, None, key.2 as f32).expect("bundled font is valid")
+        });
+        let mut atlas = font::build_atlas(&font);
+        let size = LAYER.map(|v| v as u32);
+        let view = layered_view(&field_texture(
+            &self.device,
+            &self.queue,
+            &atlas.texels,
+            size,
+            GLYPHS.len() as u32,
+        ));
+        atlas.texels = Vec::new(); // the GPU has its own copy now
+        FontSet { atlas, view, font }
+    }
+}
+
+/// Where jobs go: to a worker thread, or straight to the builder when drawing to files.
+enum Workshop {
+    Inline(Builder),
+    Thread { jobs: Sender<Job>, done: Receiver<Built> },
 }
 
 type FontKey = (FontChoice, Option<PathBuf>, u32);
@@ -132,15 +226,16 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    scene_shader: wgpu::ShaderModule,
     scene_bindings: wgpu::BindGroupLayout,
-    scene_layout: wgpu::PipelineLayout,
-    /// `None` is the background pass.
-    pipelines: HashMap<(wgpu::TextureFormat, Option<Style>), wgpu::RenderPipeline>,
+    workshop: Workshop,
+    /// At most one job of each kind is under way, so fast clicks and drags do not pile up.
+    program_pending: bool,
+    font_pending: bool,
+    programs: HashMap<ProgramKey, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     fonts: HashMap<FontKey, Rc<FontSet>>,
     no_date: wgpu::TextureView,
-    effect_pipeline: wgpu::RenderPipeline,
+    no_font: wgpu::TextureView,
     effect_uniforms: wgpu::Buffer,
     effect_group: wgpu::BindGroup,
     effect_view: wgpu::TextureView,
@@ -148,11 +243,17 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// For drawing to files: everything is built on the spot.
     pub fn new() -> Result<Self> {
-        pollster::block_on(Self::create())
+        pollster::block_on(Self::create(None))
     }
 
-    async fn create() -> Result<Self> {
+    /// For the desktop: building happens on a thread that calls `wake` after each job.
+    pub fn in_background(wake: impl Fn() + Send + 'static) -> Result<Self> {
+        pollster::block_on(Self::create(Some(Box::new(wake))))
+    }
+
+    async fn create(wake: Option<Box<dyn Fn() + Send>>) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12 | wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -222,6 +323,7 @@ impl Gpu {
         });
         let no_date = field_texture(&device, &queue, &[4.0], [1, 1], 1)
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let no_font = layered_view(&field_texture(&device, &queue, &[4.0], [1, 1], 1));
 
         let effect_shader =
             device.create_shader_module(wgpu::include_wgsl!("shaders/effects.wgsl"));
@@ -234,16 +336,6 @@ impl Gpu {
             bind_group_layouts: &[Some(&effect_bindings)],
             immediate_size: 0,
         });
-        let effect_format = wgpu::TextureFormat::Rgba16Float;
-        let effect_pipeline = pipeline(
-            &device,
-            &effect_layout,
-            &effect_shader,
-            ["vs_full", "fs_effect"],
-            effect_format,
-            None,
-            &[],
-        );
         let effect_uniforms = uniform_buffer::<EffectData>(&device, "effect");
         let effect_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effect"),
@@ -260,26 +352,50 @@ impl Gpu {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: effect_format,
+                format: EFFECT_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        let builder = Builder {
+            device: device.clone(),
+            queue: queue.clone(),
+            scene: (scene_layout, scene_shader),
+            effect: (effect_layout, effect_shader),
+        };
+        let workshop = match wake {
+            None => Workshop::Inline(builder),
+            Some(wake) => {
+                let (jobs, inbox) = channel();
+                let (outbox, done) = channel();
+                std::thread::Builder::new().name("builder".into()).spawn(move || {
+                    crate::platform::yield_to_others();
+                    for job in inbox {
+                        if outbox.send(builder.build(job)).is_err() {
+                            return;
+                        }
+                        wake();
+                    }
+                })?;
+                Workshop::Thread { jobs, done }
+            }
+        };
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
-            scene_shader,
             scene_bindings,
-            scene_layout,
-            pipelines: HashMap::new(),
+            workshop,
+            program_pending: false,
+            font_pending: false,
+            programs: HashMap::new(),
             sampler,
             fonts: HashMap::new(),
             no_date,
-            effect_pipeline,
+            no_font,
             effect_uniforms,
             effect_group,
             effect_view,
@@ -292,6 +408,8 @@ impl Gpu {
             uniforms: uniform_buffer::<SceneData>(&self.device, "scene"),
             face: Face::default(),
             date: None,
+            font: None,
+            complete: false,
         }
     }
 
@@ -351,79 +469,109 @@ impl Gpu {
         backdrop
     }
 
+    /// Does nothing until `prepare` has brought in the pipeline.
     pub fn draw_effect(&self, encoder: &mut wgpu::CommandEncoder, bg: &Background, now: f64) {
+        let Some(program) = self.programs.get(&(EFFECT_FORMAT, Program::Effect)) else { return };
         let data = EffectData {
             a: [(now * bg.speed as f64) as f32, bg.effect as u32 as f32, 16.0 / 9.0, 0.0],
             colors: bg.palette.colors().map(|[r, g, b]| [r, g, b, 1.0]),
         };
         self.queue.write_buffer(&self.effect_uniforms, 0, bytemuck::bytes_of(&data));
         let mut pass = begin_pass(encoder, &self.effect_view);
-        pass.set_pipeline(&self.effect_pipeline);
+        pass.set_pipeline(program);
         pass.set_bind_group(0, &self.effect_group, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    fn font(&mut self, cfg: &Config) -> (FontKey, Rc<FontSet>) {
-        let c = &cfg.clock;
-        // Whole steps of ten are indistinguishable from finer ones and keep slider drags cheap.
-        let custom = c.custom_font.clone().filter(|_| c.font == FontChoice::Custom);
-        let key: FontKey = (c.font, custom, (c.weight / 10.0).round() as u32 * 10);
-        if let Some(set) = self.fonts.get(&key) {
-            return (key, set.clone());
+    fn submit(&mut self, job: Job) {
+        let pending = match &job {
+            Job::Program(_) => &mut self.program_pending,
+            Job::Font(_) => &mut self.font_pending,
+        };
+        if std::mem::replace(pending, true) {
+            return; // asked again once the current one is done
         }
-        let font = font::load(key.0, key.1.as_deref(), key.2 as f32).unwrap_or_else(|err| {
-            log::warn!("falling back to Inter: {err:#}");
-            font::load(FontChoice::Inter, None, key.2 as f32).expect("bundled font is valid")
-        });
-        let mut atlas = font::build_atlas(&font);
-        let size = LAYER.map(|v| v as u32);
-        let texture =
-            field_texture(&self.device, &self.queue, &atlas.texels, size, GLYPHS.len() as u32);
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        atlas.texels = Vec::new(); // the GPU has its own copy now
-        if self.fonts.len() >= 24 {
-            self.fonts.clear();
+        match &self.workshop {
+            Workshop::Inline(builder) => {
+                let built = builder.build(job);
+                self.receive(built);
+            }
+            Workshop::Thread { jobs, .. } => drop(jobs.send(job)),
         }
-        let set = Rc::new(FontSet { atlas, view, font });
-        self.fonts.insert(key.clone(), set.clone());
-        (key, set)
     }
 
-    /// Frees the fonts and pipelines that only the settings gallery needed.
-    pub fn trim(&mut self) {
-        self.fonts.clear();
-        self.pipelines.retain(|(format, _), _| *format != OFFSCREEN);
+    fn receive(&mut self, built: Built) {
+        match built {
+            Built::Program(key, pipeline) => {
+                self.program_pending = false;
+                self.programs.insert(key, pipeline);
+            }
+            Built::Font(key, set) => {
+                self.font_pending = false;
+                // Outputs hold on to the one they use; the rest are leftovers of a slider drag.
+                if self.fonts.len() >= 3 {
+                    self.fonts.clear();
+                }
+                self.fonts.insert(key, Rc::from(set));
+            }
+        }
     }
 
-    fn pipeline(
+    fn has_program(&mut self, key: ProgramKey) -> bool {
+        if !self.programs.contains_key(&key) {
+            self.submit(Job::Program(key));
+        }
+        self.programs.contains_key(&key)
+    }
+
+    /// Finds out what can be drawn and orders whatever is missing.
+    pub fn prepare(
         &mut self,
         format: wgpu::TextureFormat,
-        style: Option<Style>,
-    ) -> &wgpu::RenderPipeline {
-        self.pipelines.entry((format, style)).or_insert_with(|| {
-            let (entries, blend) = match style {
-                Some(_) => {
-                    (["vs_clock", "fs_clock"], Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
-                }
-                None => (["vs_full", "fs_background"], None),
-            };
-            let constants = [("STYLE", style.map_or(0.0, |s| s as u32 as f64))];
-            let started = std::time::Instant::now();
-            let pipeline = pipeline(
-                &self.device,
-                &self.scene_layout,
-                &self.scene_shader,
-                entries,
-                format,
-                blend,
-                &constants,
-            );
-            log::debug!("pipeline {style:?} built in {:?}", started.elapsed());
-            pipeline
-        })
+        output: &mut Output,
+        cfg: &Config,
+    ) -> Ready {
+        if let Workshop::Thread { done, .. } = &self.workshop {
+            for built in done.try_iter().collect::<Vec<_>>() {
+                self.receive(built);
+            }
+        }
+        let key = font_key(cfg);
+        if output.font.as_ref().is_none_or(|(k, _)| *k != key) {
+            if !self.fonts.contains_key(&key) {
+                self.submit(Job::Font(key.clone()));
+            }
+            if let Some(set) = self.fonts.get(&key) {
+                output.font = Some((key, set.clone()));
+            }
+        }
+        let background = self.has_program((format, Program::Background))
+            && (cfg.background.source != Source::Animated
+                || self.has_program((EFFECT_FORMAT, Program::Effect)));
+        let clock = self.has_program((format, Program::Clock(cfg.clock.style)));
+        match (background, clock && output.font.is_some()) {
+            (true, true) => Ready::Everything,
+            // Better a still clock than one that vanishes while its new style is compiled.
+            (true, false) if !output.complete => Ready::Background,
+            _ => Ready::Nothing,
+        }
+    }
+
+    /// Frees what only earlier settings needed.
+    pub fn trim(&mut self, cfg: &Config) {
+        let key = font_key(cfg);
+        self.fonts.retain(|k, _| *k == key);
+        self.programs.retain(|(_, program), _| match program {
+            Program::Background => true,
+            Program::Clock(style) => *style == cfg.clock.style,
+            Program::Effect => cfg.background.source == Source::Animated,
+        });
+    }
+
+    /// Lets go of upload buffers, which otherwise live until the next frame is finished.
+    pub fn collect(&self) {
+        self.queue.submit([]);
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     fn refresh_date(&self, output: &mut Output, frame: &Frame, key: &FontKey, set: &FontSet) {
@@ -459,7 +607,8 @@ impl Gpu {
         });
     }
 
-    /// Records the scene into `view`. Returns true while a transition still needs frames.
+    /// Records the scene into `view`, as far as `prepare` said it is ready. Returns true while a
+    /// transition still needs frames.
     pub fn draw(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -469,11 +618,16 @@ impl Gpu {
         frame: &mut Frame,
     ) -> bool {
         let cfg = frame.cfg;
-        let style = cfg.clock.style;
-        let (font_key, set) = self.font(cfg);
-        self.refresh_date(output, frame, &font_key, &set);
+        let clock = self.programs.get(&(format, Program::Clock(cfg.clock.style)));
+        let clock = clock.zip(output.font.clone());
         let fade = frame.stage.fade(frame.now);
-        let (data, animating) = scene_data(output, frame, &set.atlas, fade);
+        let (data, animating) = match &clock {
+            Some((_, (key, set))) => {
+                self.refresh_date(output, frame, key, set);
+                scene_data(output, frame, &set.atlas, fade)
+            }
+            None => scene_data(output, frame, &Atlas::empty(), fade),
+        };
         self.queue.write_buffer(&output.uniforms, 0, bytemuck::bytes_of(&data));
 
         let previous = frame.stage.previous.as_ref().map_or(&frame.stage.current, |(b, _)| b);
@@ -493,32 +647,35 @@ impl Gpu {
                 },
                 view_entry(2, &frame.stage.current.view),
                 view_entry(3, &previous.view),
-                view_entry(4, &set.view),
+                view_entry(4, clock.as_ref().map_or(&self.no_font, |(_, (_, set))| &set.view)),
                 view_entry(5, date),
             ],
         });
-        let backdrop = (!frame.transparent).then(|| self.pipeline(format, None).clone());
-        let clock = self.pipeline(format, Some(style));
         let mut pass = begin_pass(encoder, view);
         pass.set_bind_group(0, &group, &[]);
-        if let Some(backdrop) = &backdrop {
-            pass.set_pipeline(backdrop);
+        if !frame.transparent
+            && let Some(background) = self.programs.get(&(format, Program::Background))
+        {
+            pass.set_pipeline(background);
             pass.draw(0..3, 0..1);
         }
-        pass.set_pipeline(clock);
-        pass.draw(0..4, 0..1);
+        if let Some((program, _)) = clock {
+            pass.set_pipeline(program);
+            pass.draw(0..4, 0..1);
+            output.complete = true;
+        }
         animating || fade < 1.0
     }
 
     /// Creates a texture the scene can be drawn into and later shown or read back.
-    pub fn offscreen(&self, size: [u32; 2]) -> wgpu::Texture {
+    pub fn offscreen(&self, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
             size: extent(size, 1),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: OFFSCREEN,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
@@ -528,7 +685,8 @@ impl Gpu {
 
     /// Draws one frame and reads it back.
     pub fn snapshot(&mut self, output: &mut Output, frame: &mut Frame) -> Result<image::RgbaImage> {
-        let texture = self.offscreen(frame.size);
+        while self.prepare(OFFSCREEN, output, frame.cfg) != Ready::Everything {}
+        let texture = self.offscreen(frame.size, OFFSCREEN);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if frame.cfg.background.source == Source::Animated {
@@ -795,6 +953,20 @@ fn field_texture(
         extent(size, layers),
     );
     texture
+}
+
+fn layered_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
+fn font_key(cfg: &Config) -> FontKey {
+    let c = &cfg.clock;
+    // Whole steps of ten are indistinguishable from finer ones and keep slider drags cheap.
+    let custom = c.custom_font.clone().filter(|_| c.font == FontChoice::Custom);
+    (c.font, custom, (c.weight / 10.0).round() as u32 * 10)
 }
 
 fn begin_pass(

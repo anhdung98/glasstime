@@ -36,17 +36,16 @@ impl Picture {
         let mut image = DynamicImage::from_decoder(decoder)
             .with_context(|| format!("decoding {}", path.display()))?;
         image.apply_orientation(orientation);
-        let mut picture = Self::new(image.into_rgba8());
-        // Drop the levels that are larger than the screen needs. This avoids a separate resize,
-        // which would briefly take over a hundred megabytes for a 4K picture.
-        let spare = picture.mips.windows(2).take_while(|pair| {
-            let (w, h) = pair[1].dimensions();
-            let too_large = pair[0].width().max(pair[0].height()) > MAX_TEXTURE;
-            too_large || (w >= cover[0] && h >= cover[1])
-        });
-        let spare = spare.count();
-        picture.mips.drain(..spare);
-        Ok(picture)
+        let mut image = image.into_rgba8();
+        // Pixels the screen cannot show would only take up video memory, all day long.
+        let (w, h) = (image.width() as f64, image.height() as f64);
+        let needed = (cover[0] as f64 / w).max(cover[1] as f64 / h);
+        let scale = needed.min(MAX_TEXTURE as f64 / w.max(h));
+        if scale < 1.0 {
+            let size = [w, h].map(|v| ((v * scale).round() as u32).max(1));
+            image = shrink(&image, size);
+        }
+        Ok(Self::new(image))
     }
 
     pub fn solid(color: [f32; 3]) -> Self {
@@ -88,6 +87,40 @@ impl Stats {
         }
         sum / count
     }
+}
+
+/// Scales down by averaging the area under each new pixel, without any scratch copies.
+fn shrink(src: &RgbaImage, [w, h]: [u32; 2]) -> RgbaImage {
+    // For each new pixel: the first old one it touches and how much of each it covers.
+    let spans = |from: u32, to: u32| -> Vec<(usize, Vec<f32>)> {
+        let step = from as f64 / to as f64;
+        (0..to)
+            .map(|i| {
+                let (lo, hi) = (i as f64 * step, ((i + 1) as f64 * step).min(from as f64));
+                let range = lo as u32..(hi.ceil() as u32).min(from);
+                let cover = |p: u32| (hi.min(p as f64 + 1.0) - lo.max(p as f64)).max(0.0) / step;
+                (lo as usize, range.map(|p| cover(p) as f32).collect())
+            })
+            .collect()
+    };
+    let (columns, rows) = (spans(src.width(), w), spans(src.height(), h));
+    let (data, stride) = (src.as_raw(), src.width() as usize * 4);
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for (y, tall) in &rows {
+        for (x, wide) in &columns {
+            let mut sum = [0.5f32; 4]; // rounds to nearest
+            for (j, b) in tall.iter().enumerate() {
+                let line = &data[(y + j) * stride + x * 4..][..wide.len() * 4];
+                for (pixel, a) in line.chunks_exact(4).zip(wide) {
+                    for c in 0..4 {
+                        sum[c] += pixel[c] as f32 * a * b;
+                    }
+                }
+            }
+            out.extend(sum.map(|v| v as u8));
+        }
+    }
+    RgbaImage::from_raw(w, h, out).expect("buffer matches its size")
 }
 
 fn halve(src: &RgbaImage) -> RgbaImage {
@@ -166,11 +199,14 @@ mod tests {
     }
 
     #[test]
-    fn oversized_pictures_lose_their_top_levels() {
+    fn pictures_are_no_larger_than_the_screen_needs() {
         let path = std::env::temp_dir().join(format!("glasstime-big-{}.png", std::process::id()));
-        RgbaImage::new(1000, 600).save(&path).unwrap();
-        let widths = |cover| Picture::open(&path, cover).unwrap().mips[0].width();
-        assert_eq!((widths([240, 140]), widths([251, 100]), widths([2000, 900])), (250, 500, 1000));
+        RgbaImage::from_pixel(1000, 600, image::Rgba([10, 100, 250, 255])).save(&path).unwrap();
+        let top = |cover| Picture::open(&path, cover).unwrap().mips.remove(0);
+        assert_eq!(top([240, 150]).dimensions(), (250, 150));
+        assert_eq!(top([777, 100]).dimensions(), (777, 466));
+        assert_eq!(top([2000, 900]).dimensions(), (1000, 600));
+        assert!(top([777, 100]).pixels().all(|p| p.0 == [10, 100, 250, 255]));
         std::fs::remove_file(&path).unwrap();
     }
 

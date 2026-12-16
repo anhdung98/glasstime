@@ -67,6 +67,9 @@ pub fn is_covered(_monitor: &MonitorHandle) -> bool {
 
 pub fn restore_desktop() {}
 
+/// The scheduler already favours the main thread of an app.
+pub fn yield_to_others() {}
+
 /// Decoding a 4K picture leaves hundreds of megabytes in the allocator's free lists; hand
 /// them back to the system.
 pub fn release_free_memory() {

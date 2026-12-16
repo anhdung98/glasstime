@@ -11,6 +11,11 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, SetProcessWorkingSetSize, SetThreadPriority,
+    THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PWSTR, w};
@@ -178,8 +183,26 @@ pub fn is_covered(monitor: &MonitorHandle) -> bool {
     }
 }
 
-/// The Windows heap returns large blocks on its own.
-pub fn release_free_memory() {}
+/// Called once things have settled. Starting up runs a shader compiler and decodes pictures; what
+/// they leave behind is never touched again, so let Windows take those pages back.
+pub fn release_free_memory() {
+    // SAFETY: the handles are valid for the whole process; all ones is the documented way to ask
+    // for a trim without changing any limits.
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Lowers the priority of the calling thread so that the desktop stays responsive.
+pub fn yield_to_others() {
+    // SAFETY: the pseudo handle always refers to the calling thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 
 /// Asks Explorer to repaint the real wallpaper after our window is gone.
 pub fn restore_desktop() {

@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use chrono::{Local, NaiveTime, TimeDelta};
 
-use crate::config::{Config, Effect, Lang, Palette, Source, Style};
+use crate::config::{Config, Effect, Lang, Layout, Palette, Precision, Source, Style};
 use crate::gpu::{Frame, Gpu, Stage};
 use crate::picture::Picture;
+use crate::ui::GALLERY_COLUMNS;
 
 pub const HELP: &str = "\
 glasstime render <out.png> [options]
@@ -20,7 +21,8 @@ glasstime render <out.png> [options]
   --set <section.key=v>  override any setting, e.g. clock.precision=\"millis\"
   --frames <n>           write a numbered sequence, out-0001.png and so on
   --fps <n>              frame rate of the sequence, default 30
-  --transparent          leave the background out";
+  --transparent          leave the background out
+  --gallery              one sheet with every style, for assets/gallery.webp";
 
 pub fn run(args: &[String]) -> Result<()> {
     let mut cfg = Config::default();
@@ -33,6 +35,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut picture = None;
     let mut overrides = Vec::new();
     let (mut frames, mut fps, mut transparent) = (1u32, 30u32, false);
+    let mut gallery = false;
 
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -67,6 +70,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "--frames" => frames = value()?.parse()?,
             "--fps" => fps = value()?.parse::<u32>()?.max(1),
             "--transparent" => transparent = true,
+            "--gallery" => gallery = true,
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(());
@@ -88,6 +92,27 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         None => gpu.effect_backdrop(&cfg.background),
     };
+    if gallery {
+        let columns = GALLERY_COLUMNS as u32;
+        let rows = (Style::ALL.len() as u32).div_ceil(columns);
+        let mut sheet = image::RgbaImage::new(size[0] * columns, size[1] * rows);
+        for (i, &style) in (0u32..).zip(Style::ALL) {
+            let cfg = with_overrides(&thumbnail(&cfg, style), &overrides)?;
+            let mut stage = Stage::new(backdrop.clone());
+            let mut frame = Frame {
+                cfg: &cfg,
+                stage: &mut stage,
+                size,
+                wall_clock: time,
+                now: 10.0,
+                transparent,
+            };
+            let image = gpu.snapshot(&mut gpu.output(), &mut frame)?;
+            let (x, y) = (i % columns * size[0], i / columns * size[1]);
+            image::imageops::replace(&mut sheet, &image, x as i64, y as i64);
+        }
+        return sheet.save(&out).with_context(|| format!("writing {}", out.display()));
+    }
     let many = styles.len() > 1;
     for style in styles {
         style.apply_preset(&mut cfg.clock);
@@ -118,6 +143,23 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{}", style.slug());
     }
     Ok(())
+}
+
+/// A style at its best in a very small picture.
+fn thumbnail(cfg: &Config, style: Style) -> Config {
+    let mut cfg = cfg.clone();
+    style.apply_preset(&mut cfg.clock);
+    let c = &mut cfg.clock;
+    (c.x, c.y, c.layout) = (0.5, 0.5, Layout::Inline);
+    c.precision = if style.is_dial() { Precision::Seconds } else { Precision::Minutes };
+    c.size = match style {
+        s if s.is_dial() => 0.25,
+        Style::Flip | Style::GlassPanel | Style::Segment => 0.34,
+        _ => 0.40,
+    };
+    c.show_ampm = false;
+    cfg.date.show = false;
+    cfg
 }
 
 /// Applies `section.key=value` pairs on top of a configuration.
