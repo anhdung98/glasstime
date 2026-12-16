@@ -111,7 +111,7 @@ fn shrink(src: &RgbaImage, [w, h]: [u32; 2]) -> RgbaImage {
             let mut sum = [0.5f32; 4]; // rounds to nearest
             for (j, b) in tall.iter().enumerate() {
                 let line = &data[(y + j) * stride + x * 4..][..wide.len() * 4];
-                for (pixel, a) in line.chunks_exact(4).zip(wide) {
+                for (pixel, a) in line.as_chunks::<4>().0.iter().zip(wide) {
                     for c in 0..4 {
                         sum[c] += pixel[c] as f32 * a * b;
                     }

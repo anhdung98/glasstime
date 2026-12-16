@@ -1,5 +1,6 @@
 # Measures what a first start costs: how long the settings window stops responding, processor
 # time and memory. Give several executables to compare them.
+# Without a GPU, drawing glass keeps the processor busy; the "light" case leaves that out.
 param([string[]]$Exe = @("target\release\glasstime.exe"), [int]$Rounds = 2, [string]$Out = "footprint")
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -43,12 +44,14 @@ Start-Process $first -ArgumentList "render", "`"$paper`"", "--effect", "silk", "
 [Probe]::SystemParametersInfo(20, 0, $paper, 3) | Out-Null
 Start-Sleep 5
 $env:RUST_LOG = "glasstime=debug"
-$results = foreach ($round in 1..$Rounds) { foreach ($item in $Exe) {
+$light = "[background]`nsource = `"solid`"`n[clock]`nstyle = `"minimal`"`nprecision = `"minutes`""
+$results = foreach ($round in 1..$Rounds) { foreach ($case in "first", "light") { foreach ($item in $Exe) {
     $path = (Resolve-Path $item).Path
-    $name = "$(Split-Path (Split-Path $path) -Leaf)-$round"
+    $name = "$(Split-Path (Split-Path $path) -Leaf)-$case-$round"
     # No settings file yet, so this is a first start, which opens the settings window.
     $config = Join-Path $Out "$name-$(Get-Random).toml"
-    $app = Start-Process $path -ArgumentList "--config", "`"$config`"", "--exit-after", "75" -PassThru -RedirectStandardError "$Out\$name.log"
+    if ($case -eq "light") { Set-Content $config $light }
+    $app = Start-Process $path -ArgumentList "--settings", "--config", "`"$config`"", "--exit-after", "75" -PassThru -RedirectStandardError "$Out\$name.log"
     $null = $app.Handle
     $watch = [Probe]::Watch(30)
     $app.Refresh(); $cpu = $app.TotalProcessorTime.TotalSeconds
@@ -70,6 +73,6 @@ $results = foreach ($round in 1..$Rounds) { foreach ($item in $Exe) {
         "Commit +10s" = [Math]::Round($later.committed)
     }
     Start-Sleep 3
-} }
+} } }
 $results | Format-Table -AutoSize | Out-String -Width 250 | Write-Host
 $results | Export-Csv "$Out\results.csv"

@@ -7,6 +7,23 @@ use winit::window::Window;
 
 use crate::gpu::Gpu;
 
+/// Logs steps that hold up the event loop, the thing users notice as stutter.
+pub struct Watch(std::time::Instant);
+
+impl Watch {
+    pub fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub fn step(&mut self, name: &str) {
+        let took = self.0.elapsed();
+        if took.as_millis() >= 50 {
+            log::debug!("slow: {name} took {took:?}");
+        }
+        self.0 = std::time::Instant::now();
+    }
+}
+
 pub struct Surface {
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,

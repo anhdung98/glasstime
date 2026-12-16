@@ -17,7 +17,7 @@ use crate::config::{Config, FontChoice, Monitors, Paths, Precision, Source};
 use crate::feed::{self, Feed, Request};
 use crate::gpu::{Frame, Gpu, Output, Ready, Stage};
 use crate::picture::Picture;
-use crate::surface::Surface;
+use crate::surface::{Surface, Watch};
 use crate::tray::{self, Tray};
 use crate::ui::{self, Settings};
 use crate::{font, platform};
@@ -403,7 +403,9 @@ impl App {
             let backdrop = match known {
                 Some(backdrop) => std::rc::Rc::clone(backdrop),
                 None => {
+                    let mut watch = Watch::start();
                     let backdrop = gpu.upload(picture);
+                    watch.step("upload");
                     uploaded.push((picture.clone(), backdrop.clone()));
                     backdrop
                 }
@@ -468,15 +470,18 @@ impl App {
             wall.transparent = transparent;
             platform::set_transparent(&wall.window, transparent);
         }
+        let mut watch = Watch::start();
         let format = wall.surface.config.format;
         if gpu.prepare(format, &mut wall.output, &self.cfg) == Ready::Nothing {
             wall.next = f64::INFINITY; // `Wake::Built` continues from here
             return;
         }
+        watch.step("wall prepare");
         let Some(target) = wall.surface.acquire(gpu) else {
             wall.next = now + 0.25;
             return;
         };
+        watch.step("wall acquire");
         let view = target.texture.create_view(&Default::default());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let cfg = &self.cfg;
@@ -487,8 +492,11 @@ impl App {
         let size = wall.surface.size();
         let mut frame = Frame { cfg, stage: &mut wall.stage, size, wall_clock, now, transparent };
         let animating = gpu.draw(&mut encoder, &view, format, &mut wall.output, &mut frame);
+        watch.step("wall record");
         gpu.queue.submit([encoder.finish()]);
+        watch.step("wall submit");
         target.present();
+        watch.step("wall present");
         wall.minute = wall_clock.minute();
         wall.frames += 1;
 

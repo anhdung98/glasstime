@@ -17,7 +17,7 @@ use winit::window::Window;
 use crate::app::pace;
 use crate::config::*;
 use crate::gpu::{Frame, Gpu, Output, Ready, Stage};
-use crate::surface::Surface;
+use crate::surface::{Surface, Watch};
 
 const ACCENT: Color32 = Color32::from_rgb(94, 170, 255);
 /// All styles side by side, made with `glasstime render --gallery`.
@@ -173,6 +173,7 @@ impl Settings {
             self.gallery = Some(load_gallery(&self.ctx)?);
         }
 
+        let mut watch = Watch::start();
         let mut actions = Vec::new();
         let input = self.input.take_egui_input(&self.window);
         let (tab, preview) = (&mut self.tab, self.preview.as_ref().map(|p| p.id));
@@ -207,6 +208,7 @@ impl Settings {
             self.next = self.next.min(scene.now + pace.step.min(pace.tick));
         }
 
+        watch.step("settings layout and preview");
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         for (id, delta) in &output.textures_delta.set {
             self.painter.update_texture(&gpu.device, &gpu.queue, *id, delta);
@@ -255,14 +257,18 @@ impl Settings {
             }
             image.save(path)?;
         } else {
+            watch.step("settings upload");
             let target = self.surface.acquire(gpu);
+            watch.step("settings acquire");
             if let Some(target) = &target {
                 paint(&target.texture.create_view(&Default::default()));
             }
             gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
+            watch.step("settings submit");
             if let Some(target) = target {
                 target.present();
             }
+            watch.step("settings present");
         }
         for id in &output.textures_delta.free {
             self.painter.free_texture(id);
