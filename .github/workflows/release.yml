@@ -1,0 +1,42 @@
+# Pushing a tag such as v0.1.0 builds both apps and attaches them to a GitHub release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory Glasstime | Out-Null
+          Copy-Item target/release/glasstime.exe, LICENSE, README.md Glasstime
+          Compress-Archive Glasstime Glasstime-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: Glasstime-windows-x64.zip }
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin,aarch64-apple-darwin && rustup default stable
+      - run: cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: |
+          lipo -create -output glasstime target/{aarch64,x86_64}-apple-darwin/release/glasstime
+          scripts/bundle-macos.sh glasstime
+          ditto -c -k --keepParent dist/Glasstime.app Glasstime-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: Glasstime-macos-universal.zip }
+  publish:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true }
+      - run: gh release create "$GITHUB_REF_NAME" *.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

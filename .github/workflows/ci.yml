@@ -1,0 +1,50 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows Server 2025 shares its desktop code with Windows 11 24H2, 2022 with older ones.
+        os: [windows-2025, windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Run on the desktop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/smoke-windows.ps1
+      - name: Bundle
+        if: runner.os == 'macOS'
+        run: scripts/bundle-macos.sh && ditto -c -k --keepParent dist/Glasstime.app Glasstime-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Windows'
+        with:
+          name: smoke-${{ matrix.os }}
+          path: smoke
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-2025'
+        with:
+          name: Glasstime-windows-x64
+          path: target/release/glasstime.exe
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: Glasstime-macos-arm64
+          path: Glasstime-macos-arm64.zip

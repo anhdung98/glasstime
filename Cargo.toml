@@ -1,0 +1,72 @@
+[package]
+name = "glasstime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Live dynamic clock wallpaper for Windows and macOS, with a real-time Liquid Glass shader"
+license = "MIT"
+repository = "https://github.com/anhdung98/glasstime"
+readme = "README.md"
+keywords = ["wallpaper", "clock", "live-wallpaper", "liquid-glass", "wgpu"]
+categories = ["graphics", "gui", "date-and-time"]
+exclude = ["docs/*"]
+
+[dependencies]
+ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
+anyhow = "1"
+auto-launch = "0.6"
+bytemuck = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
+directories = "6"
+egui = { version = "0.35", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.35", default-features = false }
+egui-winit = { version = "0.35", default-features = false }
+env_logger = { version = "0.11", default-features = false }
+half = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "ico"] }
+log = "0.4"
+pollster = "0.4"
+raw-window-handle = "0.6"
+rfd = { version = "0.17", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+tray-icon = { version = "0.24", default-features = false }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+wgpu = { version = "29", default-features = false, features = ["std", "wgsl", "dx12", "metal", "parking_lot"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
