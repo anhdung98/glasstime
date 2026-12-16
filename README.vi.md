@@ -27,7 +27,7 @@ bạn đang dùng, và khúc xạ hình nền đó qua lớp kính lỏng theo t
 ## Cài đặt
 
 Bản dựng cho Windows 10/11 (x64) và macOS 11 trở lên có ở
-[trang phát hành](https://github.com/anhdung98/glasstime/releases) sau khi gắn phiên bản. Mỗi commit
+[trang phát hành](https://github.com/anhdung98/glasstime/releases/latest). Mỗi commit
 cũng được [CI](https://github.com/anhdung98/glasstime/actions/workflows/ci.yml) dựng sẵn: mở một lần
 chạy và tải artifact (cần tài khoản GitHub).
 

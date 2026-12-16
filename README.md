@@ -34,7 +34,7 @@ already have, and bends that picture through real-time liquid glass.
 ## Get it
 
 Builds for Windows 10/11 (x64) and macOS 11 or later are on the
-[releases page](https://github.com/anhdung98/glasstime/releases) once a version is tagged. Every
+[releases page](https://github.com/anhdung98/glasstime/releases/latest). Every
 commit is also built by [CI](https://github.com/anhdung98/glasstime/actions/workflows/ci.yml); open
 a run and download the artifact (needs a GitHub account).
 

@@ -1,4 +1,4 @@
-# Pushing a tag such as v0.1.0 builds both apps and attaches them to a GitHub release.
+# Pushing a tag such as v1.0.0 builds both apps and attaches them to a GitHub release.
 name: Release
 on:
   push:
