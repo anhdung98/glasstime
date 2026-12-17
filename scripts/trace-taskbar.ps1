@@ -4,7 +4,7 @@ $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force trace | Out-Null
 $Out = (Resolve-Path trace).Path
 Add-Type -AssemblyName System.Drawing
-Add-Type -ReferencedAssemblies System.Drawing, System.Drawing.Common, System.Drawing.Primitives, System.Collections, System.Runtime, System.Diagnostics.Process, System.Console, System.Linq, System.Threading.Thread, System.Runtime.InteropServices @"
+Add-Type -ReferencedAssemblies System.Drawing @"
 using System; using System.Collections.Generic; using System.Diagnostics; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text; using System.Threading;
 public class Strip {
   [StructLayout(LayoutKind.Sequential)] public struct R { public int l, t, r, b; }
