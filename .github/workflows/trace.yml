@@ -1,0 +1,27 @@
+name: Trace
+on:
+  push:
+    branches: [trace-taskbar]
+permissions:
+  contents: read
+jobs:
+  trace:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($v in "v1.0.0", "v1.0.1") {
+            gh release download $v --pattern "*windows*" --dir $v
+            Expand-Archive "$v/Glasstime-windows-x64.zip" $v
+          }
+          scripts/trace-taskbar.ps1 -Exe v1.0.0/Glasstime/glasstime.exe, v1.0.1/Glasstime/glasstime.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "trace-${{ matrix.os }}", path: trace }
